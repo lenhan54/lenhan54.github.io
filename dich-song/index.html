@@ -9,6 +9,7 @@
 <link rel="manifest" href="manifest.json">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <style>
   :root{
     --bg:#0b0f14; --panel:#131a22; --panel2:#1a232f; --line:#263241;
@@ -205,7 +206,7 @@ const LANG = {
 const state = {
   myLang: localStorage.getItem("ds-lang") || "vi",
   room: null, topic: null, es: null, clientId: Math.random().toString(36).slice(2,10),
-  partnerSeen: 0, seen: new Set(), holding:false, recognition:null, finalText:"", mqtt:null, mqttReady:false, mqttBuf:new Uint8Array(0), pingTimer:null,
+  partnerSeen: 0, seen: new Set(), holding:false, recognition:null, finalText:"", mqtt:null, mqttReady:false, peer:null, peerConn:null, peerReady:false, mqttBuf:new Uint8Array(0), pingTimer:null,
   recorder:null, chunks:[], wakeLock:null, sending:false
 };
 
@@ -304,6 +305,7 @@ async function publishNtfy(payload){
 }
 async function publish(payload){
   const jobs=[];
+  if(state.peerReady && state.peerConn) jobs.push(Promise.resolve().then(()=>{ state.peerConn.send(payload); }));
   if(state.mqttReady) jobs.push(Promise.resolve().then(()=>mqttPublish(JSON.stringify(payload))));
   jobs.push(publishNtfy(payload));
   const results=await Promise.allSettled(jobs);
@@ -331,14 +333,17 @@ function mqttPublish(text){
 }
 function mqttConnect(){
   try{ if(state.mqtt) state.mqtt.close(); }catch(e){}
+  try{ if(state.peer) state.peer.destroy(); }catch(e){}
   state.mqttReady=false; state.mqttBuf=new Uint8Array(0);
-  const brokers=["wss://broker.emqx.io:8084/mqtt","wss://broker.hivemq.com:8884/mqtt"];
+  const brokers=["wss://broker.emqx.io:8084/mqtt","wss://mqtt.eclipseprojects.io:443/mqtt","wss://broker.hivemq.com:8884/mqtt"];
   let idx=0;
   const tryBroker=()=>{
     if(!state.room) return;
     let ws;
     try{ ws=new WebSocket(brokers[idx%brokers.length], "mqtt"); }catch(e){ idx++; setTimeout(tryBroker,2000); return; }
     state.mqtt=ws; ws.binaryType="arraybuffer";
+    const connTimer=setTimeout(()=>{ if(!state.mqttReady){ try{ws.close();}catch(e){} } }, 7000);
+    ws.addEventListener("close", ()=>clearTimeout(connTimer));
     ws.onopen=()=>{
       const cid="dichsong-"+state.clientId+"-"+Math.random().toString(36).slice(2,7);
       const body=[...mqttStr("MQTT"),4,0x02,0,60,...mqttStr(cid)];
@@ -377,7 +382,38 @@ function mqttConnect(){
   };
   tryBroker();
 }
-function subscribe(){ subscribeNtfy(); mqttConnect(); }
+/* PeerJS / WebRTC direct channel: first phone claims the room id, second connects to it */
+function peerSetup(){
+  if(typeof Peer==="undefined") return;
+  try{ if(state.peer) state.peer.destroy(); }catch(e){}
+  state.peerReady=false; state.peerConn=null;
+  const hostId="dichsong-"+state.room.toLowerCase()+"-host-x7k2";
+  const wireConn=conn=>{
+    state.peerConn=conn;
+    conn.on("open", ()=>{
+      state.peerReady=true; state.partnerSeen=Date.now();
+      setStatus("Live • Trực tiếp","on");
+      try{ conn.send({type:"presence", from:state.clientId, lang:state.myLang, t:Date.now()}); }catch(e){}
+    });
+    conn.on("data", m=>handleIncoming(m));
+    conn.on("close", ()=>{ state.peerReady=false; });
+    conn.on("error", ()=>{ state.peerReady=false; });
+  };
+  const becomeGuest=()=>{
+    const peer=new Peer(undefined, {debug:0});
+    state.peer=peer;
+    peer.on("open", ()=>{ wireConn(peer.connect(hostId, {reliable:true})); });
+    peer.on("error", err=>{ if(state.room) setTimeout(peerSetup, 4000); });
+  };
+  const peer=new Peer(hostId, {debug:0});
+  state.peer=peer;
+  peer.on("connection", wireConn);
+  peer.on("error", err=>{
+    if(err && err.type==="unavailable-id"){ try{peer.destroy();}catch(e){} becomeGuest(); }
+    else if(state.room){ setTimeout(peerSetup, 4000); }
+  });
+}
+function subscribe(){ subscribeNtfy(); mqttConnect(); peerSetup(); }
 setInterval(()=>{
   if(!state.room) return;
   publish({type:"presence", from:state.clientId, lang:state.myLang, t:Date.now()}).catch(()=>{});
@@ -581,6 +617,7 @@ $("shareBtn").onclick=async()=>{
 $("leaveBtn").onclick=()=>{
   if(state.es) state.es.close();
   try{ if(state.mqtt) state.mqtt.close(); }catch(e){}
+  try{ if(state.peer) state.peer.destroy(); }catch(e){}
   clearInterval(state.pingTimer);
   sessionStorage.removeItem("ds-inroom");
   state.room=null; state.topic=null;
