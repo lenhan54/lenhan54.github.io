@@ -205,7 +205,7 @@ const LANG = {
 const state = {
   myLang: localStorage.getItem("ds-lang") || "vi",
   room: null, topic: null, es: null, clientId: Math.random().toString(36).slice(2,10),
-  partnerSeen: 0, seen: new Set(), holding:false, recognition:null, finalText:"",
+  partnerSeen: 0, seen: new Set(), holding:false, recognition:null, finalText:"", mqtt:null, mqttReady:false, mqttBuf:new Uint8Array(0), pingTimer:null,
   recorder:null, chunks:[], wakeLock:null, sending:false
 };
 
@@ -277,47 +277,112 @@ function speak(text, lang){
 }
 if("speechSynthesis" in window) speechSynthesis.getVoices();
 
-/* ---------- relay (ntfy public pub/sub) ---------- */
-async function publish(payload){
+/* ---------- relay: MQTT (primary) + ntfy (fallback), dedup by id ---------- */
+function handleIncoming(m){
+  if(!m || m.from===state.clientId) return;
+  if(m.type==="presence"){
+    const was=state.partnerSeen;
+    state.partnerSeen=Date.now();
+    setStatus("Live • Trực tiếp","on");
+    if(!was) toast(state.myLang==="vi" ? "Máy kia đã vào phòng" : "The other phone joined");
+    return;
+  }
+  if(m.type==="utterance"){
+    if(state.seen.has(m.id)) return;
+    state.seen.add(m.id);
+    state.partnerSeen=Date.now(); setStatus("Live • Trực tiếp","on");
+    addMessage({ orig:m.text, trans:m.translated, transLang:state.myLang, mine:false });
+    if($("autoRead").checked) speak(m.translated, state.myLang);
+  }
+}
+async function publishNtfy(payload){
   const r=await fetch("https://ntfy.sh/"+state.topic, {
     method:"POST", body: JSON.stringify(payload),
     headers:{"Content-Type":"text/plain"}
   });
-  if(!r.ok) throw new Error("relay "+r.status);
+  if(!r.ok) throw new Error("ntfy "+r.status);
 }
-function subscribe(){
+async function publish(payload){
+  const jobs=[];
+  if(state.mqttReady) jobs.push(Promise.resolve().then(()=>mqttPublish(JSON.stringify(payload))));
+  jobs.push(publishNtfy(payload));
+  const results=await Promise.allSettled(jobs);
+  if(!results.some(r=>r.status==="fulfilled")) throw new Error("all relays failed");
+}
+function subscribeNtfy(){
   if(state.es) state.es.close();
   const es=new EventSource("https://ntfy.sh/"+state.topic+"/sse");
   state.es=es;
-  es.onopen=()=>{ setStatus(state.partnerSeen? "Live • Trực tiếp":"Đang chờ máy kia…", state.partnerSeen?"on":"wait"); };
-  es.onerror=()=>{ setStatus("Mất kết nối, đang nối lại…","wait"); };
   es.onmessage=ev=>{
     let outer; try{ outer=JSON.parse(ev.data); }catch(e){ return; }
     if(!outer.message) return;
     let m; try{ m=JSON.parse(outer.message); }catch(e){ return; }
-    if(m.from===state.clientId) return;
-    if(m.type==="presence"){
-      const was=state.partnerSeen;
-      state.partnerSeen=Date.now();
-      setStatus("Live • Trực tiếp","on");
-      if(!was) toast(state.myLang==="vi" ? "Máy kia đã vào phòng" : "The other phone joined");
-      return;
-    }
-    if(m.type==="utterance"){
-      if(state.seen.has(m.id)) return;
-      state.seen.add(m.id);
-      state.partnerSeen=Date.now(); setStatus("Live • Trực tiếp","on");
-      // m.translated is already in my language (sender translated it)
-      addMessage({ orig:m.text, trans:m.translated, transLang:state.myLang, mine:false });
-      if($("autoRead").checked) speak(m.translated, state.myLang);
-    }
+    handleIncoming(m);
   };
 }
+/* Minimal MQTT 3.1.1 over WebSocket (QoS 0), no library needed */
+function mqttEncodeLen(n){ const out=[]; do{ let b=n%128; n=Math.floor(n/128); if(n>0) b|=0x80; out.push(b);}while(n>0); return out; }
+function mqttStr(str){ const b=new TextEncoder().encode(str); return [b.length>>8, b.length&255, ...b]; }
+function mqttPacket(type, body){ return new Uint8Array([type, ...mqttEncodeLen(body.length), ...body]); }
+function mqttPublish(text){
+  if(!state.mqtt || state.mqtt.readyState!==1) throw new Error("mqtt closed");
+  const body=[...mqttStr(state.topic), ...new TextEncoder().encode(text)];
+  state.mqtt.send(mqttPacket(0x30, body));
+}
+function mqttConnect(){
+  try{ if(state.mqtt) state.mqtt.close(); }catch(e){}
+  state.mqttReady=false; state.mqttBuf=new Uint8Array(0);
+  const brokers=["wss://broker.emqx.io:8084/mqtt","wss://broker.hivemq.com:8884/mqtt"];
+  let idx=0;
+  const tryBroker=()=>{
+    if(!state.room) return;
+    let ws;
+    try{ ws=new WebSocket(brokers[idx%brokers.length], "mqtt"); }catch(e){ idx++; setTimeout(tryBroker,2000); return; }
+    state.mqtt=ws; ws.binaryType="arraybuffer";
+    ws.onopen=()=>{
+      const cid="dichsong-"+state.clientId+"-"+Math.random().toString(36).slice(2,7);
+      const body=[...mqttStr("MQTT"),4,0x02,0,60,...mqttStr(cid)];
+      ws.send(mqttPacket(0x10, body));
+    };
+    ws.onmessage=ev=>{
+      const chunk=new Uint8Array(ev.data);
+      const buf=new Uint8Array(state.mqttBuf.length+chunk.length);
+      buf.set(state.mqttBuf); buf.set(chunk, state.mqttBuf.length);
+      state.mqttBuf=buf;
+      // parse complete packets
+      for(;;){
+        const b=state.mqttBuf; if(b.length<2) break;
+        let mult=1, len=0, i=1, ok=false;
+        while(i<b.length && i<6){ const byte=b[i++]; len+=(byte&127)*mult; mult*=128; if(!(byte&128)){ ok=true; break; } }
+        if(!ok || b.length<i+len) break;
+        const type=b[0]>>4, payload=b.slice(i, i+len);
+        state.mqttBuf=b.slice(i+len);
+        if(type===2){ // CONNACK -> subscribe
+          const sub=[0,1,...mqttStr(state.topic),0];
+          ws.send(mqttPacket(0x82, sub));
+          state.mqttReady=true;
+          setStatus(state.partnerSeen? "Live • Trực tiếp":"Đang chờ máy kia…", state.partnerSeen?"on":"wait");
+          publish({type:"presence", from:state.clientId, lang:state.myLang, t:Date.now()}).catch(()=>{});
+          clearInterval(state.pingTimer);
+          state.pingTimer=setInterval(()=>{ try{ ws.send(new Uint8Array([0xC0,0])); }catch(e){} }, 30000);
+        } else if(type===3){ // PUBLISH
+          const tlen=(payload[0]<<8)|payload[1];
+          const text=new TextDecoder().decode(payload.slice(2+tlen));
+          try{ handleIncoming(JSON.parse(text)); }catch(e){}
+        }
+      }
+    };
+    ws.onclose=()=>{ state.mqttReady=false; clearInterval(state.pingTimer); if(state.room){ idx++; setTimeout(tryBroker, 2500); } };
+    ws.onerror=()=>{ try{ ws.close(); }catch(e){} };
+  };
+  tryBroker();
+}
+function subscribe(){ subscribeNtfy(); mqttConnect(); }
 setInterval(()=>{
   if(!state.room) return;
   publish({type:"presence", from:state.clientId, lang:state.myLang, t:Date.now()}).catch(()=>{});
   if(state.partnerSeen && Date.now()-state.partnerSeen>35000){
-    setStatus("Máy kia có thể đã rời phòng","wait");
+    setStatus(state.myLang==="vi" ? "Máy kia có thể đã rời phòng" : "The other phone may have left","wait");
   }
 }, 10000);
 
@@ -350,10 +415,14 @@ async function sendUtterance(text){
     state.seen.add(id);
     addMessage({orig:text, trans:translated, transLang:to, mine:true});
     if($("readMine").checked) speak(translated, to);
-    await publish({type:"utterance", id, from:state.clientId, lang:from, text, translated, t:Date.now()});
-    if(!state.partnerSeen) toast(from==="vi" ? "Đã gửi. Máy kia chưa vào phòng." : "Sent. The other phone has not joined yet.");
+    try{
+      await publish({type:"utterance", id, from:state.clientId, lang:from, text, translated, t:Date.now()});
+      if(!state.partnerSeen) toast(from==="vi" ? "Đã gửi. Máy kia chưa vào phòng." : "Sent. The other phone has not joined yet.");
+    }catch(e2){
+      toast(from==="vi" ? "Đã dịch nhưng chưa gửi sang máy kia được, kiểm tra mạng." : "Translated, but could not reach the other phone. Check connection.");
+    }
   }catch(e){
-    toast(state.myLang==="vi" ? "Dịch/gửi chưa được, kiểm tra mạng rồi thử lại." : "Could not translate/send. Check connection and retry.");
+    toast(state.myLang==="vi" ? "Chưa dịch được câu này, kiểm tra mạng rồi thử lại." : "Could not translate. Check connection and retry.");
   }finally{
     state.sending=false; $("interim").textContent="";
   }
@@ -475,6 +544,10 @@ async function enterRoom(room){
   $("homeView").classList.add("hidden");
   $("roomView").classList.add("active");
   $("roomCodeLabel").textContent=state.room;
+  sessionStorage.setItem("ds-inroom", state.room);
+  const vi = state.myLang==="vi";
+  $("inviteBtn").textContent = vi ? "Mời máy kia" : "Invite";
+  $("leaveBtn").textContent = vi ? "Thoát" : "Leave";
   paintHoldBtn();
   setStatus("Đang nối phòng…","wait");
   subscribe();
@@ -507,6 +580,9 @@ $("shareBtn").onclick=async()=>{
 };
 $("leaveBtn").onclick=()=>{
   if(state.es) state.es.close();
+  try{ if(state.mqtt) state.mqtt.close(); }catch(e){}
+  clearInterval(state.pingTimer);
+  sessionStorage.removeItem("ds-inroom");
   state.room=null; state.topic=null;
   $("roomView").classList.remove("active");
   $("homeView").classList.remove("hidden");
@@ -526,6 +602,10 @@ $("joinCode").addEventListener("keydown", e=>{ if(e.key==="Enter") $("joinBtn").
   const h=new URLSearchParams(location.hash.slice(1));
   const room=h.get("room"), lang=h.get("lang");
   if(lang==="en"||lang==="vi"){ state.myLang=lang; paintLangPick(); }
+  if(room && sessionStorage.getItem("ds-inroom")===room.toUpperCase()){
+    enterRoom(room);
+    return;
+  }
   if(room){
     $("joinCode").value=room.toUpperCase();
     toast(state.myLang==="vi" ? "Đã có mã phòng "+room.toUpperCase()+" — chọn tiếng của bạn rồi bấm Vào phòng." : "Room "+room.toUpperCase()+" — pick your language, then tap Join.");

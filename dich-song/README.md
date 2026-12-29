@@ -14,7 +14,9 @@ tiếng của mình, máy bên kia hiện bản dịch chữ lớn và tự đ�
 ## Kiến trúc MVP (không máy chủ riêng, không API key)
 
 - Giao diện tĩnh một file `index.html`, host GitHub Pages.
-- Đồng bộ hai máy qua ntfy.sh pub/sub bằng mã phòng ngẫu nhiên 6 ký tự.
+- Đồng bộ hai máy qua MQTT WebSocket công khai (EMQX/HiveMQ, client MQTT tự
+  viết trong trang) và dự phòng ntfy.sh, bằng mã phòng ngẫu nhiên 6 ký tự;
+  tin trùng bị loại theo mã tin.
 - Nhận giọng: Web Speech API của trình duyệt; máy không có thì ghi âm rồi thử
   Whisper qua Hugging Face Inference (best effort), cuối cùng là gõ chữ.
 - Dịch: Google Translate web endpoint, dự phòng MyMemory.
