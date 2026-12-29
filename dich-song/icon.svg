@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="110" fill="#0b0f14"/>
+  <circle cx="176" cy="200" r="92" fill="#2ee6a8"/>
+  <circle cx="336" cy="312" r="92" fill="#ffa14d"/>
+  <text x="176" y="232" font-family="Arial, sans-serif" font-size="92" font-weight="800" fill="#04241a" text-anchor="middle">EN</text>
+  <text x="336" y="344" font-family="Arial, sans-serif" font-size="92" font-weight="800" fill="#2b1500" text-anchor="middle">VI</text>
+</svg>
